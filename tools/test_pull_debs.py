@@ -39,7 +39,6 @@ def _asset(name: str, size: int, url: str | None = None) -> dict:
         "name": name,
         "size": size,
         "browser_download_url": url or f"https://example.invalid/{name}",
-        "state": "uploaded",
         "updated_at": "2026-01-01T00:00:00Z",
     }
 
@@ -568,19 +567,32 @@ class WaitForUploadsTests(unittest.TestCase):
         self.addCleanup(self._tmp.cleanup)
         self.repo_root = pathlib.Path(self._tmp.name)
         self.pool = self.repo_root / "pool" / "main"
-        _write_sources_toml(self.repo_root, {"foo": "org/foo", "foo-utils": "org/foo"})
-        self.clock = datetime.datetime(2026, 12, 12, 5, 46, tzinfo=datetime.timezone.utc)
-        self.slept = []
+        _write_sources_toml(self.repo_root, {"foo": "org/foo", "foo-utils": "org/foo", "bar": "org/bar"})
+        self.start = self.clock = datetime.datetime(2026, 12, 12, 6, 0, tzinfo=datetime.timezone.utc)
 
     def sleep(self, seconds):
-        self.slept.append(seconds)
         self.clock += datetime.timedelta(seconds=seconds)
 
-    def uploaded(self, name, hhmm, state="uploaded"):
-        return _asset(name, 4) | {"updated_at": f"2026-12-12T{hhmm}:00Z", "state": state}
+    @property
+    def waited(self):
+        return (self.clock - self.start).total_seconds() / 60
 
-    def run_pull(self, assets_at):
-        """`assets_at()` lists what the release holds at `self.clock`."""
+    def uploaded(self, name, minute):
+        """A file whose upload ended `minute` minutes after the run started."""
+        at = self.start + datetime.timedelta(minutes=minute)
+        return _asset(name, 4) | {"updated_at": f"{at:%Y-%m-%dT%H:%M:%SZ}"}
+
+    def run_pull(self, foo, bar=()):
+        """`foo` and `bar` list (tag, name, minute); a file is there from its minute on."""
+
+        def list_releases_fn(repo, token):
+            files = {"org/foo": foo, "org/bar": bar or [("v1", "bar_1_all.deb", -600)]}[repo]
+            files = files() if callable(files) else files
+            releases = {}
+            for tag, name, minute in files:
+                if minute <= self.waited:
+                    releases.setdefault(tag, []).append(self.uploaded(name, minute))
+            return [_release(assets, tag=tag) for tag, assets in releases.items()]
 
         def download_fn(url, dest, expected_size):
             dest.write_bytes(b"data")
@@ -590,80 +602,77 @@ class WaitForUploadsTests(unittest.TestCase):
         with contextlib.redirect_stdout(out):
             rc = pull_debs.pull_all(
                 self.repo_root,
-                list_releases_fn=lambda repo, token: [_release(assets_at())],
+                list_releases_fn=list_releases_fn,
                 download_fn=download_fn,
                 now_fn=lambda: self.clock,
                 sleep_fn=self.sleep,
             )
-        return rc, out.getvalue()
+        return rc
 
     def pooled(self):
         return sorted(f.name for f in self.pool.glob("*.deb"))
 
+    def endless(self):
+        """Uploads that never stop: the newest file is always a minute old."""
+        return [("v1", "foo_1_all.deb", self.waited - 1), ("v1", "foo-utils_1_all.deb", -600)]
+
     def test_waits_for_the_rest_of_a_release_that_is_being_uploaded(self):
-        files = [("foo_1_all.deb", "05:45"), ("foo-utils_1_all.deb", "05:50")]
-
-        def assets_at():
-            return [self.uploaded(n, at) for n, at in files if at <= f"{self.clock:%H:%M}"]
-
-        rc, out = self.run_pull(assets_at)
+        rc = self.run_pull([("v1", "foo_1_all.deb", -1), ("v1", "foo-utils_1_all.deb", 4)])
         self.assertEqual(rc, 0)
-        self.assertIn("NEW: 2", out)
-        self.assertEqual(self.pooled(), ["foo-utils_1_all.deb", "foo_1_all.deb"])
-        self.assertGreaterEqual(f"{self.clock:%H:%M}", "05:55")
+        self.assertEqual(self.pooled(), ["bar_1_all.deb", "foo-utils_1_all.deb", "foo_1_all.deb"])
 
-    def test_a_file_still_being_uploaded_is_waited_for(self):
-        def assets_at():
-            done = f"{self.clock:%H:%M}" >= "05:48"
-            return [
-                self.uploaded("foo_1_all.deb", "04:00"),
-                self.uploaded("foo-utils_1_all.deb", "05:48" if done else "05:40", "uploaded" if done else "starter"),
-            ]
-
-        rc, _ = self.run_pull(assets_at)
+    def test_waits_through_the_longest_pause_seen_between_two_workflows(self):
+        # fpgas.online-test-designs build-0.0.post1079: 628 s
+        rc = self.run_pull([("v1", "foo_1_all.deb", -1), ("v1", "foo-utils_1_all.deb", -1 + 628 / 60)])
         self.assertEqual(rc, 0)
-        self.assertEqual(self.pooled(), ["foo-utils_1_all.deb", "foo_1_all.deb"])
-        self.assertTrue(self.slept)
+        self.assertIn("foo-utils_1_all.deb", self.pooled())
 
     def test_a_finished_release_is_not_waited_for(self):
-        rc, _ = self.run_pull(
-            lambda: [self.uploaded("foo_1_all.deb", "05:30"), self.uploaded("foo-utils_1_all.deb", "05:30")]
-        )
-        self.assertEqual(rc, 0)
-        self.assertEqual(self.slept, [])
+        self.assertEqual(self.run_pull([("v1", "foo_1_all.deb", -16), ("v1", "foo-utils_1_all.deb", -16)]), 0)
+        self.assertEqual(self.waited, 0)
 
     def test_fresh_files_we_already_have_are_not_waited_for(self):
         self.pool.mkdir(parents=True)
         for name in ("foo_1_all.deb", "foo-utils_1_all.deb"):
             (self.pool / name).write_bytes(b"data")
-        rc, _ = self.run_pull(
-            lambda: [self.uploaded("foo_1_all.deb", "05:45"), self.uploaded("foo-utils_1_all.deb", "05:45")]
+        self.assertEqual(self.run_pull([("v1", "foo_1_all.deb", -1), ("v1", "foo-utils_1_all.deb", -1)]), 0)
+        self.assertEqual(self.waited, 0)
+
+    def test_fresh_files_that_are_not_registered_are_not_waited_for(self):
+        rc = self.run_pull(
+            [("v1", "foo_1_all.deb", -60), ("v1", "foo-utils_1_all.deb", -60)]
+            + [("v1", name, -1) for name in ("notes.txt", "other_1_all.deb", "foo_bad name_all.deb")]
         )
         self.assertEqual(rc, 0)
-        self.assertEqual(self.slept, [])
+        self.assertEqual(self.waited, 0)
 
-    def test_uploads_that_never_stop_fail_the_run_and_take_nothing(self):
+    def test_uploads_that_never_stop_fail_the_run_and_take_nothing_of_that_release(self):
+        finished = [("v0", "foo_0_all.deb", -600), ("v0", "foo-utils_0_all.deb", -600)]
         with self.assertLogs("pull_debs", "ERROR") as log:
-            rc, out = self.run_pull(
-                lambda: [self.uploaded("foo_1_all.deb", f"{self.clock:%H:%M}")]
-                + [self.uploaded("foo-utils_1_all.deb", "04:00")]
-            )
+            rc = self.run_pull(lambda: self.endless() + finished)
         self.assertEqual(rc, 2)
-        self.assertIn("NEW: 0", out)
-        self.assertEqual(self.pooled(), [])
-        self.assertIn("still being uploaded", "".join(log.output))
-        self.assertLessEqual(sum(self.slept), 31 * 60)
+        self.assertEqual(self.pooled(), ["bar_1_all.deb", "foo-utils_0_all.deb", "foo_0_all.deb"])
+        self.assertIn("org/foo: release v1 was still being uploaded", "".join(log.output))
+        self.assertLess(self.waited, 46)
 
-    def test_what_a_broken_upload_left_behind_does_not_hold_up_the_rest(self):
-        rc, _ = self.run_pull(
-            lambda: [
-                self.uploaded("foo_1_all.deb", "04:00"),
-                self.uploaded("foo-utils_1_all.deb", "04:00"),
-                self.uploaded("notes.txt", "04:00", "starter"),
-            ]
-        )
-        self.assertEqual(rc, 0)
-        self.assertEqual(self.slept, [])
+    def test_all_repos_share_the_waiting_time(self):
+        with self.assertLogs("pull_debs", "ERROR") as log:
+            rc = self.run_pull(self.endless, lambda: [("v1", "bar_1_all.deb", self.waited - 1)])
+        self.assertEqual(rc, 2)
+        self.assertEqual(self.pooled(), [])
+        self.assertIn("org/bar: release v1 was still being uploaded", "".join(log.output))
+        self.assertLess(self.waited, 46)
+
+    def test_a_listing_that_fails_during_the_wait_takes_nothing_and_fails(self):
+        def foo():
+            if self.waited:
+                raise OSError("502")
+            return [("v1", "foo_1_all.deb", -1)]
+
+        with self.assertLogs("pull_debs", "ERROR"):
+            rc = self.run_pull(foo)
+        self.assertEqual(rc, 2)
+        self.assertEqual(self.pooled(), ["bar_1_all.deb"])
 
 
 if __name__ == "__main__":
