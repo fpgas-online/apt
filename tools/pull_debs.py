@@ -18,6 +18,13 @@ fails. Otherwise a repo that publishes only to its own apt archive -- or a
 package name that never matched anything -- sits here indefinitely while
 the job stays green and the package never appears in the archive.
 
+A release is collected whole. Source repos upload the files of a build one
+after the other, which can take minutes, so a release whose newest file is
+younger than SETTLE is still being uploaded: this script waits for it, and
+takes none of its files and fails the run if the uploads go on beyond
+WAIT_LIMIT. Otherwise the archive offers half a build until the next run.
+A file that a second workflow adds later than SETTLE is not waited for.
+
 Public release assets download anonymously; GITHUB_TOKEN (if set) is only
 used to raise the GitHub API rate limit for the release-listing calls.
 
@@ -31,6 +38,7 @@ The script has no third-party dependencies; everything is stdlib.
 from __future__ import annotations
 
 import argparse
+import datetime
 import json
 import logging
 import os
@@ -38,6 +46,7 @@ import pathlib
 import re
 import sys
 import tempfile
+import time
 import tomllib
 import urllib.error
 import urllib.request
@@ -52,6 +61,11 @@ USER_AGENT = "fpgas-online-apt"
 ASSET_NAME_RE = re.compile(
     r"^[a-z0-9.+-]+_[A-Za-z0-9.+~:-]+_(all|amd64|arm64|armhf)\.deb$"
 )
+
+# The files of one build follow each other within seconds.
+SETTLE = datetime.timedelta(minutes=5)
+# How long one run waits altogether, for all source repos.
+WAIT_LIMIT = datetime.timedelta(minutes=30)
 
 _LINK_NEXT_RE = re.compile(r'<([^>]+)>\s*;\s*rel="next"')
 
@@ -143,6 +157,49 @@ def list_releases(
     return releases
 
 
+def uploading_for(release: dict, now: datetime.datetime) -> datetime.timedelta:
+    """How much longer `release` counts as still being uploaded; zero or less
+    when its files are settled.
+
+    A file in a state other than `uploaded` is on its way. One that stays so
+    beyond WAIT_LIMIT is what a broken upload leaves behind: it is not waited
+    for, and if it is one of ours its download fails and says so."""
+    left = datetime.timedelta(0)
+    for asset in release.get("assets", []):
+        age = now - datetime.datetime.fromisoformat(asset["updated_at"])
+        left = max(left, SETTLE - age)
+        if asset["state"] != "uploaded" and age < WAIT_LIMIT:
+            left = max(left, datetime.timedelta(minutes=1))
+    return left
+
+
+def list_settled(
+    repo: str,
+    has_new: Callable[[dict], bool],
+    list_fn: Callable[[], list[dict]],
+    deadline: datetime.datetime,
+    now_fn: Callable[[], datetime.datetime],
+    sleep_fn: Callable[[float], None],
+) -> tuple[list[dict], set[str]]:
+    """The releases of `repo`, listed again until none that has something new
+    for us is still being uploaded. Returns them with the tags of those that
+    still were at `deadline`."""
+    while True:
+        releases = list_fn()
+        now = now_fn()
+        busy = {
+            r["tag_name"]: left
+            for r in releases
+            if not r.get("draft") and has_new(r) and (left := uploading_for(r, now)) > datetime.timedelta(0)
+        }
+        if not busy or now >= deadline:
+            return releases, set(busy)
+        # A second more than needed: GitHub's times have whole seconds.
+        wait = min(max(busy.values()), deadline - now).total_seconds() + 1
+        LOG.info("%s: %s still being uploaded, looking again in %d s", repo, ", ".join(sorted(busy)), wait)
+        sleep_fn(wait)
+
+
 def download(url: str, dest: pathlib.Path, expected_size: int | None = None) -> int:
     """Download `url` (a public release asset URL) to `dest`, streaming to a
     temp file in the same directory. If `expected_size` is given, the byte
@@ -186,13 +243,16 @@ def pull_all(
     list_releases_fn: Callable[[str, str | None], list[dict]] = list_releases,
     download_fn: Callable[[str, pathlib.Path, int | None], int] = download,
     token: str | None = None,
+    now_fn: Callable[[], datetime.datetime] = lambda: datetime.datetime.now(datetime.timezone.utc),
+    sleep_fn: Callable[[float], None] = time.sleep,
 ) -> int:
     """Pull every new .deb asset -- across every release -- for every
     package in tools/package_sources.toml into pool/main/. Always prints a
     final 'NEW: n' line, counting the packages that succeeded even if
     others failed. Returns 0 on success, 2 if any package's release-listing
-    or asset download failed, or if any registered package's source repo
-    offers no matching .deb at all.
+    or asset download failed, if a release was still being uploaded after
+    WAIT_LIMIT, or if any registered package's source repo offers no matching
+    .deb at all.
 
     That last case is an error, not a skip: registering a package here is a
     claim that the repo publishes it, and a claim nothing checks is a claim
@@ -213,14 +273,39 @@ def pull_all(
     # API call. A failed listing is remembered too (None), so it is reported
     # for each of the repo's packages without being retried for each.
     listings: dict[str, list[dict] | None] = {}
+    unfinished: dict[str, set[str]] = {}
+    deadline = now_fn() + WAIT_LIMIT
+
+    def has_new(repo: str, release: dict) -> bool:
+        entries = [entry for entry, r in sources.items() if r == repo]
+        return any(
+            asset["name"] not in existing and any(provides(entry, asset["name"]) for entry in entries)
+            for asset in release.get("assets", [])
+            if asset["name"].endswith(".deb")
+        )
 
     for package, repo in sources.items():
         if repo not in listings:
             try:
-                listings[repo] = list_releases_fn(repo, token)
+                listings[repo], unfinished[repo] = list_settled(
+                    repo,
+                    lambda release: has_new(repo, release),
+                    lambda: list_releases_fn(repo, token),
+                    deadline,
+                    now_fn,
+                    sleep_fn,
+                )
             except Exception:
                 LOG.exception("failed to list releases for %s", repo)
                 listings[repo] = None
+            for tag in sorted(unfinished.get(repo, ())):
+                LOG.error(
+                    "%s: release %s is still being uploaded after %s; none of its files were taken",
+                    repo,
+                    tag,
+                    WAIT_LIMIT,
+                )
+                had_error = True
         releases = listings[repo]
         if releases is None:
             LOG.error("%s (%s) was not checked: its releases could not be listed", package, repo)
@@ -243,7 +328,7 @@ def pull_all(
                     LOG.warning("rejecting asset with unexpected name: %s", name)
                     continue
                 offered += 1
-                if name in existing:
+                if name in existing or release["tag_name"] in unfinished[repo]:
                     continue
 
                 dest = pool_dir / name
