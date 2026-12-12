@@ -79,8 +79,16 @@ jobs:
             echo "pushed=true" >> "$GITHUB_OUTPUT"
           fi
 
+      # Not "did this run push something": a publish that failed would then
+      # wait for the next new package (#22).
+      - name: Is anything in pool/ not published yet?
+        id: publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: uv run --python 3.12 python tools/publish_due.py
+
       - name: Publish the apt repository
-        if: steps.commit.outputs.pushed == 'true' || github.event.inputs.force_update == 'true'
+        if: steps.publish.outputs.due == 'true' || github.event.inputs.force_update == 'true'
         # A push made with the default GITHUB_TOKEN never triggers other
         # workflows (GitHub's anti-recursion rule), so publish.yml's `push`
         # trigger won't fire for the commit above -- dispatch it explicitly.
