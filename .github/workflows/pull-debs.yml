@@ -2,7 +2,9 @@ name: Pull debs from source repos
 
 on:
   schedule:
-    - cron: "*/15 * * * *"
+    # Asks for four an hour; GitHub starts a few a day (README, "How packages
+    # get here"). Off the quarter hours, where GitHub delays starts the most.
+    - cron: "7,22,37,52 * * * *"
   workflow_dispatch:
     inputs:
       force_update:

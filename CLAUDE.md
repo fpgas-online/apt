@@ -28,7 +28,7 @@ their own repo (no cross-repo token needed): one release per build (`build-<vers
 rolling release of the current series tag (`v0.0`, `v0.1`, ...). The apt repo pulls every
 `<package>_*.deb` asset from *all* of the repo's releases, not just the latest. A
 `package_sources.toml` entry ending in `*` is a prefix, for one package per kernel. The
-`.github/workflows/pull-debs.yml` workflow runs on a schedule (every 15 minutes) and on
+`.github/workflows/pull-debs.yml` workflow runs on a schedule (asks for four an hour; GitHub starts it every several hours) and on
 demand, downloading any new asset via `tools/pull_debs.py`, committing `pool/` if
 anything changed, then explicitly dispatching `publish.yml` (a `GITHUB_TOKEN` push
 never triggers other workflows on its own). `publish.yml` picks each suite's packages
