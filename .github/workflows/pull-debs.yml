@@ -3,7 +3,8 @@ name: Pull debs from source repos
 on:
   schedule:
     # Asks for four an hour; GitHub starts a few a day (README, "How It
-    # Works"). Off the quarter hours, where GitHub delays starts the most.
+    # Works"). Not at the start of the hour, which GitHub names as a time of
+    # high load, when it delays starts.
     - cron: "7,22,37,52 * * * *"
   workflow_dispatch:
     inputs:
