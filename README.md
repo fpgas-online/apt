@@ -41,7 +41,7 @@ Suites: `bookworm`, `trixie`. The infra repo's `fpgas-apt` ansible role does thi
    - The schedule asks for four runs an hour, but GitHub starts them several hours apart, sometimes a day. A new release can take that long to reach apt.
    - To pull at once: `gh workflow run pull-debs.yml --repo fpgas-online/apt`.
    - A release that is still being uploaded (its newest registered package is under 15 minutes old) is waited for, up to 45 minutes in all for one run. If the uploads have not stopped by then, the run takes none of that release's files and fails.
-3. If any new `.deb`s were pulled, the workflow commits them to `pool/main/` and dispatches `publish.yml` (a push made with the workflow's own `GITHUB_TOKEN` never triggers other workflows by itself). `workflow_dispatch` with `force_update: true` republishes without new debs.
+3. If any new `.deb`s were pulled, the workflow commits them to `pool/main/`. It dispatches `publish.yml` whenever `pool/` differs from what the last successful publish put online (`tools/publish_due.py`), so a publish that failed is tried again by the next run, with or without new packages (a push made with the workflow's own `GITHUB_TOKEN` never triggers other workflows by itself). `workflow_dispatch` with `force_update: true` republishes without new debs.
 4. `publish.yml` picks each suite's packages from the pool (`tools/suite_debs.py`: a package whose version ends in `~deb12` or `~deb13` was built for that suite and goes to it alone; every other package goes to every suite) and calls the shared [`mithro/apt-repo-action`](https://github.com/mithro/apt-repo-action) publish workflow, which indexes, signs (secret `APT_GPG_PRIVATE_KEY`) and deploys to GitHub Pages.
 
 ### Push-based ingest (legacy path)
@@ -63,10 +63,12 @@ tools/
   package_sources.toml       Package name -> source GitHub repo map
   pull_debs.py               Pulls new debs from source repos' GitHub Releases
   test_pull_debs.py          Unit tests for pull_debs.py
+  publish_due.py             Says whether pool/ holds something not published yet
+  test_publish_due.py        Unit tests for publish_due.py
   suite_debs.py              Picks the packages of the pool that one suite publishes
   test_suite_debs.py         Unit tests for suite_debs.py
 .github/workflows/
-  pull-debs.yml              Pulls new debs on a schedule, commits them, dispatches publish.yml
+  pull-debs.yml              Pulls new debs on a schedule, commits them, dispatches publish.yml when one is due
   receive-deb.yml            Legacy push-based deb ingest (repository_dispatch), dispatches publish.yml
   publish.yml                Indexes, signs and deploys via mithro/apt-repo-action
   lint.yml                   CI: unit tests of tools/, shellcheck

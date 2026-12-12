@@ -30,7 +30,8 @@ rolling release of the current series tag (`v0.0`, `v0.1`, ...). The apt repo pu
 `package_sources.toml` entry ending in `*` is a prefix, for one package per kernel. The
 `.github/workflows/pull-debs.yml` workflow runs on a schedule (asks for four an hour; GitHub starts it every several hours) and on
 demand, downloading any new asset via `tools/pull_debs.py`, committing `pool/` if
-anything changed, then explicitly dispatching `publish.yml` (a `GITHUB_TOKEN` push
+anything changed, then explicitly dispatching `publish.yml` if `pool/` differs from what the
+last successful publish put online (`tools/publish_due.py`; a `GITHUB_TOKEN` push
 never triggers other workflows on its own). `publish.yml` picks each suite's packages
 (`tools/suite_debs.py`: a version ending in `~deb12` or `~deb13` is that suite's build alone)
 and calls the shared mithro/apt-repo-action publish workflow, which indexes, signs and deploys.
