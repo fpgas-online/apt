@@ -8,12 +8,12 @@ This repository hosts Debian packages used by fpgas.online Raspberry Pi nodes. P
 
 ## Hosted Packages
 
-`tools/package_sources.toml` lists every package and the repository that builds it. They are:
+`tools/package_sources.toml` lists every package and the repository that builds it. They include:
 
 - the Pi node setup (`fpgas-online-setup-pi`);
 - the camera (`fpgas-online-cam`);
 - the Tiny Tapeout bridge and demos;
-- per-board packages from fpgas.online-test-designs: bitstreams, tools, debug packages, and the Acorn's LitePCIe driver.
+- packages from fpgas.online-test-designs: one per board and a few for several boards. Each board also has bitstream, tools and debug packages, and the Acorn has its LitePCIe driver.
 
 ## Adding the Repository
 
