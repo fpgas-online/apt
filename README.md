@@ -8,9 +8,12 @@ This repository hosts Debian packages used by fpgas.online Raspberry Pi nodes. P
 
 ## Hosted Packages
 
-- **fpgas-online-cam** -- Camera streaming tools for FPGA board video feeds.
-- **fpgas-online-setup-pi** -- Pi node configuration, services, and environment setup.
-- **fpgas-online-tt** -- Tiny Tapeout demo-board serial bridge daemon for tinytapeout.fpgas.online.
+`tools/package_sources.toml` lists every package and the repository that builds it. They include:
+
+- the Pi node setup (`fpgas-online-setup-pi`);
+- the camera (`fpgas-online-cam`);
+- the Tiny Tapeout bridge and demos;
+- packages from fpgas.online-test-designs: one per board and a few for several boards. Each board also has bitstream, tools and debug packages, and the Acorn has its LitePCIe driver.
 
 ## Adding the Repository
 
@@ -30,15 +33,15 @@ sudo apt update
 sudo apt install fpgas-online-setup-pi
 ```
 
-Suites: `bookworm`, `trixie`. The infra repo's `fpgas-apt` ansible role does this.
+Suites: `bookworm`, `trixie`. The infra repo's `fpgas_apt` ansible role does this.
 
 ## How It Works
 
 ### Pull-based ingest (primary path, secretless)
 
-1. Each deb-producing source repository (listed in `tools/package_sources.toml`) publishes every green `main` build's `.deb` as an asset on a GitHub Release in its own repo: one release per build (`build-<version>`), or the rolling release of the current series tag (`v0.0`, `v0.1`, ...). Either way a repo accumulates releases. Each release is created with the source repo's own `GITHUB_TOKEN` — no cross-repo token is ever needed.
+1. Each deb-producing source repository (listed in `tools/package_sources.toml`) publishes `.deb`s built from green `main` commits as assets on GitHub Releases in its own repo. Its build workflow says which commits: fpgas.online-cam's publishes only a commit that changed a packaged file. A repo makes one release per build (`build-<version>`), or uses the rolling release of the current series tag (`v0.0`, `v0.1`, ...). Either way a repo accumulates releases. Each release is created with the source repo's own `GITHUB_TOKEN` — no cross-repo token is ever needed.
 2. The `pull-debs` workflow in this repository runs on a schedule and on demand (`workflow_dispatch`). For each source repo it enumerates *all* of that repo's GitHub Releases (paginated) and pulls every `<package>_*.deb` asset not already present in `pool/main/`, downloading them anonymously (`tools/pull_debs.py`). A registered package that no release offers fails the run: the other packages are still pulled.
-   - The schedule asks for four runs an hour, but GitHub starts them several hours apart, sometimes a day. A new release can take that long to reach apt.
+   - The schedule asks for four runs an hour (`pull-debs.yml`). Its own comment says GitHub starts only a few a day, hours apart; we hold no measurement of the delay. To see how long a release waited, compare its time with the pool's commits (`git log -- pool/main`).
    - To pull at once: `gh workflow run pull-debs.yml --repo fpgas-online/apt`.
    - A release that is still being uploaded (its newest registered package is under 15 minutes old) is waited for, up to 45 minutes in all for one run. If the uploads have not stopped by then, the run takes none of that release's files and fails.
 3. If any new `.deb`s were pulled, the workflow commits them to `pool/main/`. It dispatches `publish.yml` whenever `pool/` differs from what the last successful publish put online (`tools/publish_due.py`), so a publish that failed is tried again by the next run, with or without new packages (a push made with the workflow's own `GITHUB_TOKEN` never triggers other workflows by itself). `workflow_dispatch` with `force_update: true` republishes without new debs.
